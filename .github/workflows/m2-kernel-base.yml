@@ -1,0 +1,231 @@
+name: M2 Base 24A446 XNU Kernel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb375fc-m2-kernel-base-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  UNIXNU_DEVICE: ${{ github.workspace }}/device
+  DEFCONFIG: bootstrap_defconfig
+  FRAMEWORK_REVISION: 5dc00d201496a1e7a72d1f5db23f041eb94ace1c
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out pinned UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ env.FRAMEWORK_REVISION }}
+          path: framework
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Detect Xcode 26 and install host tools
+        run: |
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          if [ -d /Applications/Xcode_26.6.app ]; then
+            XCODE_APP=/Applications/Xcode_26.6.app
+          else
+            XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+            [ -n "$XCODE_APP" ] || XCODE_APP=/Applications/Xcode.app
+          fi
+          echo "Selected Xcode: $XCODE_APP"
+          test -n "$XCODE_APP"
+          echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+          brew install llvm lld mtools dtc openssl@3 zstd
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          echo "OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+          if [ -n "${KERNEL_CACHE_KEY:-}" ]; then
+            echo "HAS_CACHE_KEY=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_CACHE_KEY=false" >> "$GITHUB_ENV"
+          fi
+          uname -m
+          df -h "$GITHUB_WORKSPACE"
+        env:
+          KERNEL_CACHE_KEY: ${{ secrets.KERNEL_CACHE_KEY }}
+
+      - name: Prepare the pinned build
+        id: prepare
+        working-directory: framework
+        run: |
+          test "$(cat ../device/ci/framework-revision)" = "$FRAMEWORK_REVISION"
+          test "$(git rev-parse HEAD)" = "$FRAMEWORK_REVISION"
+          git apply ../device/patches/framework/prepare-xnu-source.patch
+          ./unixnu defconfig "$DEFCONFIG"
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['status']))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'work={ctx.work}\n')
+          PY
+
+      - name: Key the encrypted kernel cache
+        id: kernel-cache-key
+        if: env.HAS_CACHE_KEY == 'true'
+        working-directory: framework
+        run: python3 ../device/ci/ci-kernel-cache.py key
+
+      - name: Restore the encrypted kernel cache
+        id: kernel-cache
+        if: env.HAS_CACHE_KEY == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/kcache
+          key: ${{ steps.kernel-cache-key.outputs.cache-key }}
+          restore-keys: ${{ steps.kernel-cache-key.outputs.restore-key }}
+
+      - name: Decrypt and validate the kernel cache
+        if: env.HAS_CACHE_KEY == 'true' && steps.kernel-cache.outputs.cache-matched-key != ''
+        continue-on-error: true
+        working-directory: framework
+        env:
+          KERNEL_CACHE_KEY: ${{ secrets.KERNEL_CACHE_KEY }}
+          WORK: ${{ steps.prepare.outputs.work }}
+          IPSW_PIN: ${{ steps.kernel-cache-key.outputs.ipsw-pin }}
+        run: |
+          bash ../device/ci/cache-crypt.sh unpack "$RUNNER_TEMP/kcache" .
+          python3 ../device/ci/ci-kernel-cache.py validate --work "$WORK" --ipsw-pin "$IPSW_PIN"
+          if [ -d "$WORK/tree/build/xnu/fileset-reference" ]; then
+            find "$WORK/tree/build/xnu/fileset-reference" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
+          fi
+
+      - name: Build arm64e 24A446 base kernel
+        id: kernel
+        working-directory: framework
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./unixnu build kernel
+
+      - name: Export compile-record manifest (metadata only)
+        if: steps.kernel.outcome == 'success'
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          work = Path(os.environ['WORK'])
+          obj_dir = work / 'tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
+          records = sorted(str(p.relative_to(obj_dir)) for p in obj_dir.rglob('*.json')) if obj_dir.is_dir() else []
+          kpath = work / 'kernel/kernel.macho'
+          out = Path(os.environ['RUNNER_TEMP']) / 'kernel-manifest.json'
+          out.write_text(json.dumps({
+              'kernel_bytes': kpath.stat().st_size if kpath.is_file() else 0,
+              'kernel_sha256': hashlib.sha256(kpath.read_bytes()).hexdigest() if kpath.is_file() else '',
+              'compile_record_count': len(records),
+              'compile_records': records,
+              'xcode': subprocess.check_output(['xcodebuild', '-version'], text=True).strip(),
+          }, indent=2) + '\n')
+          PY
+
+      - name: Encrypt base kernel for operator
+        if: steps.kernel.outcome == 'success'
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          python3 device/ci/seal-build.py "$WORK/kernel" "$RUNNER_TEMP/sealed" device/ci/recipient.pem
+
+      - name: Upload recipient-encrypted kernel
+        if: steps.kernel.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-base-encrypted-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/sealed/kernel.tar.gz.cms
+            ${{ runner.temp }}/sealed/manifest.json
+            ${{ runner.temp }}/kernel-manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Encrypt the kernel cache
+        id: kernel-cache-pack
+        if: env.HAS_CACHE_KEY == 'true' && steps.kernel.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        working-directory: framework
+        env:
+          KERNEL_CACHE_KEY: ${{ secrets.KERNEL_CACHE_KEY }}
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          if [ -d "$WORK/tree/build/xnu/fileset-reference" ]; then
+            find "$WORK/tree/build/xnu/fileset-reference" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
+          fi
+          rel="${WORK#"$PWD"/}"
+          bash ../device/ci/cache-crypt.sh pack "$RUNNER_TEMP/kcache" . \
+            "$rel/xnu-inputs.json" "$rel/tree/.cache/xnu-work" "$rel/tree/.cache/fakeroot" \
+            "$rel/tree/build/xnu/ios-obj" "$rel/tree/build/xnu/fileset-reference" out/ipsw
+
+      - name: Save the encrypted kernel cache
+        if: env.HAS_CACHE_KEY == 'true' && steps.kernel-cache-pack.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/kcache
+          key: ${{ steps.kernel-cache-key.outputs.cache-key }}
+
+      - name: Collect text logs
+        id: logs
+        if: always() && steps.prepare.outcome == 'success'
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          dst = Path(os.environ['RUNNER_TEMP']) / 'public-logs'
+          dst.mkdir(exist_ok=True)
+          for src in (Path(os.environ['WORK']) / 'logs').glob('*.log'):
+              raw = src.read_bytes()
+              if b'\0' in raw:
+                  continue
+              text = raw.decode('utf-8', 'replace')
+              text = re.sub(r'https?://[^\s"\']*[?&](?:token|sig|signature|key|X-Amz-Signature)=[^\s"\']*',
+                            '***', text, flags=re.I)
+              (dst / src.name).write_text(text)
+          PY
+
+      - name: Upload text logs
+        if: always() && steps.logs.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-base-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/public-logs/*.log
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Clean plaintext inputs
+        if: always()
+        run: rm -rf framework/out "$RUNNER_TEMP/sealed" "$RUNNER_TEMP/kcache"

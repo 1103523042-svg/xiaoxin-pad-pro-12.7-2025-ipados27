@@ -1,0 +1,39 @@
+## SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION                    = 0x00010019
+  BASE_NAME                      = XnuLz
+  FILE_GUID                      = 4D16A2E8-935B-4B08-9F12-7E0E375FC001
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = XnuLzEntry
+
+[Sources]
+  XnuLz.c
+  Layout.h
+  LzmaDecompressLibInternal.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  UniXNUPkg/UniXNUPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  PrintLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid       ## CONSUMES
+  gEfiSimpleFileSystemProtocolGuid  ## CONSUMES
+  gEfiBlockIoProtocolGuid           ## PRODUCES
+  gEfiDevicePathProtocolGuid        ## PRODUCES
+  gUniXNULoaderProtocolGuid         ## CONSUMES
+
+[Guids]
+  gEfiFileInfoGuid

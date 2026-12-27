@@ -1,0 +1,255 @@
+name: M2 NativeMali Bundle (iOS 27 arm64e)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: Mesa git commit or tag (author reference 85fda3b36405bcaea8bffc64aa4f2651dc90770d)
+        default: "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  UNIXNU_COMMIT: 7307c26ea5053a9b7a3e58b81a12b6f1d5a2b226
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bundle:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out pinned UniXNU (for AdrenoMetal shared headers)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ env.UNIXNU_COMMIT }}
+          path: unixnu
+          persist-credentials: false
+
+      - name: Init AdrenoMetal submodule only
+        working-directory: unixnu
+        run: git submodule update --init --depth 1 drivers/AdrenoMetal
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Detect Xcode and install build tools
+        run: |
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          if [ -d /Applications/Xcode_26.6.app ]; then
+            XCODE_APP=/Applications/Xcode_26.6.app
+          else
+            XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+            [ -n "$XCODE_APP" ] || XCODE_APP=/Applications/Xcode.app
+          fi
+          echo "Selected Xcode: $XCODE_APP"
+          test -n "$XCODE_APP"
+          echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+          brew install llvm meson ninja pkg-config openssl@3 bison flex glslang
+          python3 -m pip install --break-system-packages mako pyyaml packaging
+          echo "OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+          echo "LLVM_OBJCOPY=$(brew --prefix llvm)/bin/llvm-objcopy" >> "$GITHUB_ENV"
+          echo "SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain nightly --component rust-src
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Restore Mesa iOS27 static libs cache
+        id: mesa-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/mesa-ios27-out
+          key: mesa-panfrost-v11-ios27-${{ inputs.mesa_ref }}
+
+      - name: Check out Mesa source
+        env:
+          MESA_REF: ${{ inputs.mesa_ref }}
+        run: |
+          git clone --filter=blob:none --no-checkout https://gitlab.freedesktop.org/mesa/mesa.git "$RUNNER_TEMP/mesa-src"
+          git -C "$RUNNER_TEMP/mesa-src" checkout "$MESA_REF" || {
+            echo "Commit $MESA_REF not found directly; fetching mesa-25.2.0"
+            git -C "$RUNNER_TEMP/mesa-src" fetch --depth 1 origin tag mesa-25.2.0
+            git -C "$RUNNER_TEMP/mesa-src" checkout mesa-25.2.0
+          }
+          git -C "$RUNNER_TEMP/mesa-src" rev-parse HEAD
+          cp -f "$GITHUB_WORKSPACE/device/nativemali/panvk-darwin/v11.xml" "$RUNNER_TEMP/mesa-src/src/panfrost/genxml/v11.xml"
+          mkdir -p "$RUNNER_TEMP/mesa-src/src/panfrost/vulkan/darwin_shim"
+          cp -f "$GITHUB_WORKSPACE/device/nativemali/panvk-darwin/xf86drm.h" \
+                "$GITHUB_WORKSPACE/device/nativemali/panvk-darwin/panthor_darwin_shim.c" \
+                "$GITHUB_WORKSPACE/device/nativemali/drivers/gpu/Tb375fcMaliABI.h" \
+                "$RUNNER_TEMP/mesa-src/src/panfrost/vulkan/darwin_shim/"
+          git -C "$RUNNER_TEMP/mesa-src" apply "$GITHUB_WORKSPACE/device/nativemali/panvk-darwin/mesa-panvk-darwin.patch"
+
+      - name: Cross-compile Mesa Panfrost/NIR/Valhall static libs for arm64e-apple-ios
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/mesa-ios27-out" "$RUNNER_TEMP/stub-bin"
+          CLANG="$(xcrun --sdk iphoneos --find clang)"
+          CLANGXX="$(xcrun --sdk iphoneos --find clang++)"
+          AR="$(xcrun --sdk iphoneos --find ar)"
+          STRIP="$(xcrun --sdk iphoneos --find strip)"
+          for tool in mesa_clc vtn_bindgen2 panfrost_compile; do
+            cat > "$RUNNER_TEMP/stub-bin/$tool" <<'STUB'
+          #!/bin/sh
+          if [ "${1:-}" = "--version" ]; then
+            echo "$0 0.0.0"
+            exit 0
+          fi
+          echo "unexpected stub invocation: $0 $*" >&2
+          exit 1
+          STUB
+            chmod +x "$RUNNER_TEMP/stub-bin/$tool"
+          done
+          export PATH="$RUNNER_TEMP/stub-bin:$PATH"
+          cat > "$RUNNER_TEMP/ios27-arm64e.ini" <<EOF
+          [binaries]
+          c = '$CLANG'
+          cpp = '$CLANGXX'
+          objc = '$CLANG'
+          ar = '$AR'
+          strip = '$STRIP'
+          pkg-config = '/usr/bin/false'
+
+          [host_machine]
+          system = 'darwin'
+          cpu_family = 'aarch64'
+          cpu = 'arm64'
+          endian = 'little'
+
+          [properties]
+          needs_exe_wrapper = true
+
+          [built-in options]
+          c_args = ['-target', 'arm64e-apple-ios27.0', '-isysroot', '$SDK_PATH', '-fstack-protector-strong', '-DPANTHOR_DARWIN=1']
+          cpp_args = ['-target', 'arm64e-apple-ios27.0', '-isysroot', '$SDK_PATH', '-fstack-protector-strong', '-DPANTHOR_DARWIN=1']
+          objc_args = ['-target', 'arm64e-apple-ios27.0', '-isysroot', '$SDK_PATH', '-fstack-protector-strong', '-DPANTHOR_DARWIN=1']
+          c_link_args = ['-target', 'arm64e-apple-ios27.0', '-isysroot', '$SDK_PATH', '-fstack-protector-strong']
+          cpp_link_args = ['-target', 'arm64e-apple-ios27.0', '-isysroot', '$SDK_PATH', '-fstack-protector-strong']
+          objc_link_args = ['-target', 'arm64e-apple-ios27.0', '-isysroot', '$SDK_PATH', '-fstack-protector-strong']
+          EOF
+          CC="$CLANG" CXX="$CLANGXX" CFLAGS="" CXXFLAGS="" CPPFLAGS="" LDFLAGS="" \
+          meson setup "$RUNNER_TEMP/mesa-ios27-out" "$RUNNER_TEMP/mesa-src" \
+            --wrap-mode=nodownload \
+            --cross-file "$RUNNER_TEMP/ios27-arm64e.ini" \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=panfrost \
+            -Dplatforms=macos \
+            -Dmesa-clc=system \
+            -Dprecomp-compiler=system \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgbm=disabled \
+            -Dllvm=disabled \
+            -Dxmlconfig=disabled \
+            -Dshader-cache=enabled \
+            -Dtools= \
+            -Dbuild-tests=false \
+            -Dvideo-codecs= \
+            -Dvulkan-layers= \
+            -Dlibunwind=disabled \
+            -Dlmsensors=disabled \
+            -Dvalgrind=disabled \
+            -Dexpat=disabled \
+            -Dzstd=disabled \
+            -Dbuildtype=release \
+            -Db_ndebug=true
+          ninja -C "$RUNNER_TEMP/mesa-ios27-out" \
+            src/panfrost/lib/libpanfrost_lib.a \
+            src/panfrost/lib/libpan-arch-v11.a \
+            src/panfrost/lib/libpan-format-v11.a \
+            src/panfrost/model/libpanfrost_model_lib.a \
+            src/panfrost/compiler/libpanfrost_compiler.a \
+            src/panfrost/compiler/bifrost/libpanfrost_bifrost.a \
+            src/panfrost/compiler/bifrost/libpanfrost_bifrost_disasm.a \
+            src/panfrost/compiler/bifrost/valhall/libpanfrost_valhall_disasm.a \
+            src/panfrost/compiler/midgard/libpanfrost_midgard.a \
+            src/panfrost/compiler/midgard/libpanfrost_midgard_disasm.a \
+            src/compiler/nir/libnir.a \
+            src/compiler/libcompiler.a \
+            src/util/libmesa_util.a \
+            src/util/libmesa_util_simd.a \
+            src/util/blake3/libblake3.a \
+            src/c11/impl/libmesa_util_c11.a
+
+      - name: Save Mesa iOS27 static libs cache
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mesa-ios27-out
+          key: mesa-panfrost-v11-ios27-${{ inputs.mesa_ref }}
+
+      - name: Build air-to-valhall, csf-mali-v11, Rust FFI, and NativeAdrenoMetal.bundle
+        env:
+          MESA_SRC: ${{ runner.temp }}/mesa-src
+          MESA_IOS_BUILD: ${{ runner.temp }}/mesa-ios27-out
+          DARWIN_DRM_INC: ${{ runner.temp }}/darwin-drm
+          UNIXNU_UPSTREAM: ${{ github.workspace }}/unixnu
+          MALI_ABI_DIR: ${{ github.workspace }}/device/nativemali/drivers/gpu
+          SDKROOT: ${{ env.SDK_PATH }}
+        run: |
+          mkdir -p "$DARWIN_DRM_INC/drm-uapi"
+          cp -f "$MESA_SRC/include/drm-uapi/"*.h "$DARWIN_DRM_INC/drm-uapi/"
+          cp -f "$GITHUB_WORKSPACE/device/nativemali/panvk-darwin/xf86drm.h" "$DARWIN_DRM_INC/"
+          NM="$GITHUB_WORKSPACE/device/nativemali/drivers/ipados27-nativemali"
+          python3 "$NM/air-to-valhall/build_ios27.py"
+          python3 "$NM/csf-mali-v11/build_ios27.py"
+          IPHONEOS_DEPLOYMENT_TARGET=27.0 cargo build \
+            --manifest-path "$NM/Cargo.toml" \
+            -p native-metal-mali-ffi \
+            --release \
+            --target arm64e-apple-ios \
+            -Z build-std=std,panic_abort
+          python3 "$NM/build_native_mali_bundle.py"
+
+      - name: Encrypt NativeAdrenoMetal.bundle for operator
+        run: |
+          NM="$GITHUB_WORKSPACE/device/nativemali/drivers/ipados27-nativemali"
+          mkdir -p "$RUNNER_TEMP/sealed"
+          tar -czf "$RUNNER_TEMP/nativemali.tar.gz" -C "$NM/bundle-out" .
+          "$OPENSSL" cms -encrypt -binary -aes-256-gcm \
+            -in "$RUNNER_TEMP/nativemali.tar.gz" \
+            -out "$RUNNER_TEMP/sealed/nativemali.tar.gz.cms" -outform DER \
+            -recip "$GITHUB_WORKSPACE/device/ci/recipient.pem" \
+            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          sealed = Path(os.environ['RUNNER_TEMP']) / 'sealed'
+          c = (sealed / 'nativemali.tar.gz.cms').read_bytes()
+          (sealed / 'manifest.json').write_text(json.dumps({
+              'GITHUB_REPOSITORY': os.environ['GITHUB_REPOSITORY'],
+              'GITHUB_SHA': os.environ['GITHUB_SHA'],
+              'GITHUB_RUN_ID': os.environ['GITHUB_RUN_ID'],
+              'GITHUB_RUN_ATTEMPT': os.environ['GITHUB_RUN_ATTEMPT'],
+              'ciphertext_sha256': hashlib.sha256(c).hexdigest(),
+          }, indent=2) + '\n')
+          PY
+
+      - name: Upload recipient-encrypted NativeMali bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: nativemali-bundle-encrypted-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/sealed/nativemali.tar.gz.cms
+            ${{ runner.temp }}/sealed/manifest.json
+          if-no-files-found: error
+          retention-days: 7
