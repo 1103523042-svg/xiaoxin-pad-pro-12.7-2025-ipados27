@@ -3,7 +3,7 @@
 - **更新日期**：2026-12-27
 - **目标设备**：Lenovo Xiaoxin Pad Pro 12.7（2025）/ `TB375FC`（序列号 `HA2CXN73`，`product=P98300DA2`，MT6897 / 天玑 8300，4×A510 + 4×A715，8 GiB LPDDR5X + 256 GiB UFS 4.0，**BOE `nt36532_dsi_vdo_144hz_boe_lcm_drv` 2944×1840** 面板）
 - **目标系统**：iPadOS 27.0.1（Build `24A446`，`iPad17,3` / `J820AP`，`arm64e`，`xnu-12377`，`NativeMetal-on-Mali-G615 v11`）
-- **代码仓库**：[`1103523042-svg/tb375fc-ipados27-boe`](https://github.com/1103523042-svg/tb375fc-ipados27-boe)（`main` 提交 [`77a2f04`](https://github.com/1103523042-svg/tb375fc-ipados27-boe/commit/77a2f04) 已固化 `io_copy_to` 对齐故障根因修复与 `v20as` Wi-Fi 增强；内核 CI Run [`52092329383`](https://github.com/1103523042-svg/tb375fc-ipados27-boe/actions/runs/52092329383)）
+- **代码仓库**：[`yuannengliang/tb375fc-ipados27-boe`](https://github.com/yuannengliang/tb375fc-ipados27-boe)（`main` 提交 [`77a2f04`](https://github.com/yuannengliang/tb375fc-ipados27-boe/commit/77a2f04) 已固化 `io_copy_to` 对齐故障根因修复与 `v20as` Wi-Fi 增强；内核 CI Run [`52092329383`](https://github.com/yuannengliang/tb375fc-ipados27-boe/actions/runs/52092329383)）
 - **当前实机镜像**：[vendor_boot_a-ipados27-boe-v20at-r2-iofix.img](file:///home/yuan/shuaji/out/vendor_boot_a-ipados27-boe-v20at-r2-iofix.img)（`67,108,864 B`，SHA-256 `72f5d7aa825528eab6201816722345da98250e0a9b609c3394772ae55aa02ba8` — 基于 `v20at-boe-r2` 精确 1 指令热修 `io_copy_to` + `--panic-screen-only` 纯净启动）
 
 ---
@@ -47,17 +47,17 @@ flowchart LR
 - 利用 `sdc83 + sdc84` 建立 64 GiB 持久化 APFS Data 分区（UUID `77CF13A5-8F25-462A-B2A3-B5A95F2B01C5`），并在 `[54,220,288 .. 58,066,431]` 写入通过验证的 14.67 GiB VerifiedRoot 只读区（`OS` `2F8E6EED-68D5-4261-B8A3-12571BAA2DD4`、`SystemOS` `F914C62A-AD00-47C6-8281-5746291C339A`）。
 
 ### 2. 已攻克的 7 个阻塞性难关
-1. **`diag5`（[`3b74dcb`](https://github.com/1103523042-svg/tb375fc-ipados27-boe/commit/3b74dcb)）**：修复 `_assert_ml_cpu_signal_is_enabled` 在 SMP 启动期与 `_sheng_sigp_recover()` 并发清理 `SIGPdisabled` 的断言竞态（现已在 `cpu_common.c` 永久源码固化）。
-2. **`diag7`（[`53d635a`](https://github.com/1103523042-svg/tb375fc-ipados27-boe/commit/53d635a)）**：修复 MT6897 `DISP_OVL` 混合下 `_vc_colors` Alpha 字节为 `0x00` 导致控制台文本黑底全透明不可见的问题。
-3. **`diag8`（[`93019f2`](https://github.com/1103523042-svg/tb375fc-ipados27-boe/commit/93019f2)）**：修复 [SourceRootPolicies.cpp](file:///home/yuan/shuaji/ci-repo/package/SourceRootPolicies.cpp) 误调 `vr_open` 应调 `vr_open_header`，并移除导致早死锁的 `offline-mobile-graphics-load=1`。
-4. **`diag9`（[`21e2cb8`](https://github.com/1103523042-svg/tb375fc-ipados27-boe/commit/21e2cb8)）**：修复 `OSMetaClass::preModLoad`/`postModLoad` 与 `sKextLock` 的 AB-BA 死锁（已在 `OSKext.cpp` 与 `OSMetaClass.cpp` 源码固化），首次在 `HA2CXN73` 真机点亮 UFS VerifiedRoot + Mali-G615 + BOE 触控 + 按键 + 旋转全部硬件子系统。
-5. **`diag10`（[`3e77e43`](https://github.com/1103523042-svg/tb375fc-ipados27-boe/commit/3e77e43)）**：定位并修复 `-include owner-data-volume.h` 覆盖 CLI `-DXNU_OWNER_DATA_VOLUME_UUID` 造成的旧 Data UUID 错配（`405CF527... → 77CF13A5...`），**首次成功进入 iPadOS 27.0.1 液态玻璃锁屏且 BOE 触控可用**。
-6. **`v20at-boe-r2`（[`405a7fc`](https://github.com/1103523042-svg/tb375fc-ipados27-boe/commit/405a7fc) / Run [`52092329383`](https://github.com/1103523042-svg/tb375fc-ipados27-boe/actions/runs/52092329383)）**：
+1. **`diag5`（[`3b74dcb`](https://github.com/yuannengliang/tb375fc-ipados27-boe/commit/3b74dcb)）**：修复 `_assert_ml_cpu_signal_is_enabled` 在 SMP 启动期与 `_sheng_sigp_recover()` 并发清理 `SIGPdisabled` 的断言竞态（现已在 `cpu_common.c` 永久源码固化）。
+2. **`diag7`（[`53d635a`](https://github.com/yuannengliang/tb375fc-ipados27-boe/commit/53d635a)）**：修复 MT6897 `DISP_OVL` 混合下 `_vc_colors` Alpha 字节为 `0x00` 导致控制台文本黑底全透明不可见的问题。
+3. **`diag8`（[`93019f2`](https://github.com/yuannengliang/tb375fc-ipados27-boe/commit/93019f2)）**：修复 [SourceRootPolicies.cpp](file:///home/yuan/shuaji/ci-repo/package/SourceRootPolicies.cpp) 误调 `vr_open` 应调 `vr_open_header`，并移除导致早死锁的 `offline-mobile-graphics-load=1`。
+4. **`diag9`（[`21e2cb8`](https://github.com/yuannengliang/tb375fc-ipados27-boe/commit/21e2cb8)）**：修复 `OSMetaClass::preModLoad`/`postModLoad` 与 `sKextLock` 的 AB-BA 死锁（已在 `OSKext.cpp` 与 `OSMetaClass.cpp` 源码固化），首次在 `HA2CXN73` 真机点亮 UFS VerifiedRoot + Mali-G615 + BOE 触控 + 按键 + 旋转全部硬件子系统。
+5. **`diag10`（[`3e77e43`](https://github.com/yuannengliang/tb375fc-ipados27-boe/commit/3e77e43)）**：定位并修复 `-include owner-data-volume.h` 覆盖 CLI `-DXNU_OWNER_DATA_VOLUME_UUID` 造成的旧 Data UUID 错配（`405CF527... → 77CF13A5...`），**首次成功进入 iPadOS 27.0.1 液态玻璃锁屏且 BOE 触控可用**。
+6. **`v20at-boe-r2`（[`405a7fc`](https://github.com/yuannengliang/tb375fc-ipados27-boe/commit/405a7fc) / Run [`52092329383`](https://github.com/yuannengliang/tb375fc-ipados27-boe/actions/runs/52092329383)）**：
    - 将 `native_gpu_addon_write` 替换为上游同款 `m5_write_root_file_posix()`（`unlink` + `open`/`write`/`fchown(0,0)`/`fchmod(0644)`/`fsync`/`sys_fstat64`/`sys_close` 强校验），完整写入 **38 项 `disabled.plist`** 彻底根除 `watchdogd` 复生导致的自动关机重启；
    - 合入 `kern_memorystatus.c` 动态 Jetsam 下限、`kern_shutdown.c` `[REBOOT-AUDIT]`、`vm_shared_region_pager.c` 可回收队列与 APFS UPL 防死锁修复、`ubc_subr.c` 8 核并行签名校验（`cs_native4k_prepare`）；
    - 通过 [pack_boe_linux.py](file:///home/yuan/shuaji/ci-repo/scripts/v20at/pack_boe_linux.py) 开启 `early-retire=1 vsync=60 vsync-fixed=1 ca-triple-buffer=1 init-orient=3 rotation-hid=1` 并移除重复拷贝 `sheng-staged-apps=1`。
-7. **`v20at-r2-diag`（[`39de26f`](https://github.com/1103523042-svg/tb375fc-ipados27-boe/commit/39de26f)）**：在 [patch_boe_diag_probe.py](file:///home/yuan/shuaji/ci-repo/scripts/v20at/patch_boe_diag_probe.py) 增加 `--observability-only` 纯观测模式，免 CI 重编验证 4 项原生修复，并成功在实机捕获随机重启的精确内核崩溃现场。
-8. **`ESR 0x96000061` Wi-Fi `io_copy_to` 根因修复（[`77a2f04`](https://github.com/1103523042-svg/tb375fc-ipados27-boe/commit/77a2f04) + `v20at-r2-iofix`）**：
+7. **`v20at-r2-diag`（[`39de26f`](https://github.com/yuannengliang/tb375fc-ipados27-boe/commit/39de26f)）**：在 [patch_boe_diag_probe.py](file:///home/yuan/shuaji/ci-repo/scripts/v20at/patch_boe_diag_probe.py) 增加 `--observability-only` 纯观测模式，免 CI 重编验证 4 项原生修复，并成功在实机捕获随机重启的精确内核崩溃现场。
+8. **`ESR 0x96000061` Wi-Fi `io_copy_to` 根因修复（[`77a2f04`](https://github.com/yuannengliang/tb375fc-ipados27-boe/commit/77a2f04) + `v20at-r2-iofix`）**：
    - 从崩溃屏幕精确还原：`pc = _memcpy + 0x94`（尾段 `stp x12, x13, [x3, #32]`，`far = 0xfffffffac345a82c` 非 8B 对齐），`lr = io_copy_to + 0x18` ← `wf_tx15_submit + 0x30` ← `wifi_cmd_up`（`CID_BSS_ACTIVATE_CTRL` `76 B`）。
    - **根因**：XNU `_wimg_to_pte()` 仅对 `[gPhysBase, gPhysBase + gPhysSize)` 保留 Normal-NC；当前 4 GiB 高位方案 `gPhysBase = 0x130000000`，导致 EMI 与 Wi-Fi DMA 池（`0x8D900000`）被静默降级为 Device 内存，而 `io_copy_to()` 仍走 WC `memcpy()` 捷径引发确定性 Alignment Fault（这也解释了之前无崩溃屏的 `v20at-boe-r2` 静默卡在菜单界面）。
    - **源码修复（`77a2f04`）**：移除 [Tb375fcConnSys.cpp](file:///home/yuan/shuaji/ci-repo/nativemali/drivers/ipados27-nativemali/mt6897-drivers/wifi-m6/Tb375fcConnSys.cpp) 的 WC `memcpy()` 捷径，恒走 4B 对齐 `volatile uint32_t *` 循环；并在 [build_v20at_boe_kernel.py](file:///home/yuan/shuaji/ci-repo/scripts/v20at/build_v20at_boe_kernel.py) 移植完整 `v20as` Wi-Fi 修复（`SPE_IDX_SEL=1` + 3 模式回退、E 核自适应轮询、`tx_lock` 批处理、25s 缓存清理）与回归门禁；在 [patch_boe_diag_probe.py](file:///home/yuan/shuaji/ci-repo/scripts/v20at/patch_boe_diag_probe.py) 新增 `--panic-screen-only`（干净启动无彩条/无 `-v` 滚屏开销，保留崩溃大字堆栈屏）。
@@ -107,7 +107,7 @@ flowchart LR
 3. **影音硬解验收**：验证 Safari / B站 / 抖音 `Tb375fcVdec` 硬件视频解码与真彩播放。
 
 ### Phase 5 — 工程固化、安全回滚与上游同步
-1. 所有源码改动持续实时推送到 GitHub `1103523042-svg/tb375fc-ipados27-boe`（严格杜绝任何专有固件、Apple 二进制、解密内核或私钥入库）。
+1. 所有源码改动持续实时推送到 GitHub `yuannengliang/tb375fc-ipados27-boe`（严格杜绝任何专有固件、Apple 二进制、解密内核或私钥入库）。
 2. 维持完整、经过验证的本地备份与一键无损回滚原厂 ColorOS 方案。
 
 ---
