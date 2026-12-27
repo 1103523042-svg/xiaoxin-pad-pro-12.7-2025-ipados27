@@ -19,3 +19,5 @@ target/
 __pycache__/
 *.pyc
 .DS_Store
+.collab-logs/
+collab-logs/
