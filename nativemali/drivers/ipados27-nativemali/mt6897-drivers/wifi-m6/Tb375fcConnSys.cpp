@@ -148,12 +148,14 @@ static void io_copy_from(void *dst, uintptr_t src_va, uint32_t len) {
 }
 
 static void io_copy_to(uintptr_t dst_va, const void *src, uint32_t len, bool is_wc) {
+    /* XNU _wimg_to_pte() downgrades kIOMapWriteCombineCache to Device memory for any
+     * physical address outside [gPhysBase, gPhysBase + gPhysSize). On 4 GiB high-bank
+     * boots (gPhysBase = 0x130000000), EMI and Wi-Fi DMA pool (0x8D900000) are mapped
+     * as Device, where _memcpy()'s unaligned overlapping tail stp triggers ESR 0x96000061.
+     * Always use strictly 4-byte-aligned volatile 32-bit stores (safe on both Device and
+     * Normal-NC memory across 4 GiB and 7.03 GiB RAM layouts). */
+    (void)is_wc;
     const auto *s = static_cast<const uint8_t *>(src);
-    if (is_wc) {
-        memcpy(reinterpret_cast<void *>(dst_va), s, len);
-        __asm__ volatile("dsb sy" ::: "memory");
-        return;
-    }
     uint32_t i = 0;
     while (i < len && ((dst_va + i) & 3u) != 0u) {
         uintptr_t a = (dst_va + i) & ~3ULL;

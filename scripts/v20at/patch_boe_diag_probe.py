@@ -722,7 +722,14 @@ def main() -> int:
         action="store_true",
         help="Skip legacy binary behavior fixes (vr_open, modload cave, Data UUID, assert_sigp nop) and verify they are already natively built into the kernel; apply only visual bands, panic screen, early exception dumper, and _vc_colors alpha=0xFF.",
     )
+    parser.add_argument(
+        "--panic-screen-only",
+        action="store_true",
+        help="Implies --observability-only and installs ONLY pre-MMU FB_SETUP (no band 2), gFont, early_exc, panic_screen, and _vc_colors alpha=0xFF with zero colored boot bands.",
+    )
     args = parser.parse_args()
+    if args.panic_screen_only:
+        args.observability_only = True
 
     target_data_uuid = args.data_uuid.strip().upper()
     if len(target_data_uuid) != 36 or not target_data_uuid.isascii():
@@ -903,24 +910,28 @@ def main() -> int:
                 raise SystemExit(f"{label} too large: {len(code):#x} B > limit {limit:#x} B")
             return code, elf_syms
 
-        # Stage 1: Blue band 1 at _start (MMU off)
-        c1, _ = build_and_check(
-            ".text\n.global _start\n_start:\n"
-            + PAINT_PREMMU.format(args="x0", band=1, lo=f"{COLORS[1][0]:#x}", hi=f"{COLORS[1][1]:#x}")
-            + "  b target\n",
-            stage1_va,
-            {"target": start_first_cpu},
-            STAGE1_LIMIT,
-            "stage1",
-        )
+        # Stage 1: Blue band 1 at _start (MMU off) — skipped in --panic-screen-only mode
+        if not args.panic_screen_only:
+            c1, _ = build_and_check(
+                ".text\n.global _start\n_start:\n"
+                + PAINT_PREMMU.format(args="x0", band=1, lo=f"{COLORS[1][0]:#x}", hi=f"{COLORS[1][1]:#x}")
+                + "  b target\n",
+                stage1_va,
+                {"target": start_first_cpu},
+                STAGE1_LIMIT,
+                "stage1",
+            )
 
-        # Stage 2: Magenta band 2 + Cave B2 pre-MMU vinfo fill & 24 MiB TTBR1 FB mapping
+        # Stage 2: (Optional magenta band 2 +) Cave B2 pre-MMU vinfo fill & 24 MiB TTBR1 FB mapping
         # Guard with cbnz x21, 10f so secondary cores (_start_cpu) and idle wakeups
         # (_resume_idle_cpu) do NOT repaint the cleared screen or clobber live _vinfo/PTs.
+        stage2_band = "" if args.panic_screen_only else PAINT_PREMMU.format(
+            args="x20", band=2, lo=f"{COLORS[2][0]:#x}", hi=f"{COLORS[2][1]:#x}"
+        )
         c2, _ = build_and_check(
             ".text\n.global _start\n_start:\n"
             "  cbnz x21, 10f\n"
-            + PAINT_PREMMU.format(args="x20", band=2, lo=f"{COLORS[2][0]:#x}", hi=f"{COLORS[2][1]:#x}")
+            + stage2_band
             + FB_SETUP.format(
                 a0=f"{vinfo_va & 0xFFFF:#x}",
                 a1=f"{(vinfo_va >> 16) & 0xFFFF:#x}",
@@ -933,38 +944,39 @@ def main() -> int:
             stage2_va,
             {"target": mmu_enable_va + 4},
             STAGE2_LIMIT,
-            "stage2+B2",
+            "stage2+B2" if not args.panic_screen_only else "stage2_fb_only",
         )
 
-        # Post-MMU shared painter + bands 3..13
-        postmmu_code, postmmu_syms = build_and_check(
-            build_postmmu_source(vinfo_va),
-            postmmu_va,
-            {
-                "ret_after_mmu": after_mmu_va + 4,
-                "callee_pe_iokit": pe_iokit_target,
-                "ret_pe_iokit": pe_iokit_va + 4,
-                "callee_init_scr": init_scr_target,
-                "ret_init_scr": init_scr_va + 4,
-                "callee_bsd_init": bsd_init_target,
-                "ret_bsd_init": bsd_init_call_va + 4,
-                "callee_storage": storage_target,
-                "ret_storage": storage_va + 4,
-                "callee_iokit_bsd": iokit_bsd_target,
-                "ret_iokit_bsd": iokit_bsd_va + 4,
-                "callee_late_disp": late_disp_target,
-                "ret_late_disp": late_disp_va + 4,
-                "callee_wifi_probe": wifi_probe_target,
-                "ret_wifi_probe": wifi_probe_va + 4,
-                "callee_mountroot": mountroot_target,
-                "ret_mountroot": mountroot_va + 4,
-                "callee_load_init": load_init_target,
-                "ret_load_init": load_init_va + 4,
-            },
-            POSTMMU_LIMIT,
-            "postmmu(bands3..13)",
-            entry="paint_band_vinfo",
-        )
+        # Post-MMU shared painter + bands 3..13 — skipped in --panic-screen-only mode
+        if not args.panic_screen_only:
+            postmmu_code, postmmu_syms = build_and_check(
+                build_postmmu_source(vinfo_va),
+                postmmu_va,
+                {
+                    "ret_after_mmu": after_mmu_va + 4,
+                    "callee_pe_iokit": pe_iokit_target,
+                    "ret_pe_iokit": pe_iokit_va + 4,
+                    "callee_init_scr": init_scr_target,
+                    "ret_init_scr": init_scr_va + 4,
+                    "callee_bsd_init": bsd_init_target,
+                    "ret_bsd_init": bsd_init_call_va + 4,
+                    "callee_storage": storage_target,
+                    "ret_storage": storage_va + 4,
+                    "callee_iokit_bsd": iokit_bsd_target,
+                    "ret_iokit_bsd": iokit_bsd_va + 4,
+                    "callee_late_disp": late_disp_target,
+                    "ret_late_disp": late_disp_va + 4,
+                    "callee_wifi_probe": wifi_probe_target,
+                    "ret_wifi_probe": wifi_probe_va + 4,
+                    "callee_mountroot": mountroot_target,
+                    "ret_mountroot": mountroot_va + 4,
+                    "callee_load_init": load_init_target,
+                    "ret_load_init": load_init_va + 4,
+                },
+                POSTMMU_LIMIT,
+                "postmmu(bands3..13)",
+                entry="paint_band_vinfo",
+            )
 
         font_blob = assemble_font(font_dir, font_va, work)
         if len(font_blob) > FONT_LIMIT:
@@ -1018,27 +1030,31 @@ def main() -> int:
             raise SystemExit(f"{label} overlaps non-zero bytes at {va:#x}")
         data[fo : fo + len(blob)] = blob
 
-    place(stage1_va, c1, "stage1")
-    place(stage2_va, c2, "stage2+B2")
-    place(postmmu_va, postmmu_code, "postmmu")
+    if not args.panic_screen_only:
+        place(stage1_va, c1, "stage1")
+    place(stage2_va, c2, "stage2_fb_only" if args.panic_screen_only else "stage2+B2")
+    if not args.panic_screen_only:
+        place(postmmu_va, postmmu_code, "postmmu")
     place(font_va, font_blob, "font")
     place(early_exc_va, exc_code, "early_exc")
     if not args.observability_only:
         place(modload_va, modload_code, "modload_lock")
     place(p_load, p_code, "panic_screen")
 
-    struct.pack_into("<I", data, file_offset(entry_va), branch(entry_va, stage1_va))
+    if not args.panic_screen_only:
+        struct.pack_into("<I", data, file_offset(entry_va), branch(entry_va, stage1_va))
     struct.pack_into("<I", data, file_offset(mmu_enable_va), branch(mmu_enable_va, stage2_va))
-    struct.pack_into("<I", data, file_offset(after_mmu_va), branch(after_mmu_va, postmmu_syms["stage3"]))
-    struct.pack_into("<I", data, file_offset(pe_iokit_va), branch(pe_iokit_va, postmmu_syms["stage4_5"]))
-    struct.pack_into("<I", data, file_offset(init_scr_va), branch(init_scr_va, postmmu_syms["stage6"]))
-    struct.pack_into("<I", data, file_offset(bsd_init_call_va), branch(bsd_init_call_va, postmmu_syms["stage7"]))
-    struct.pack_into("<I", data, file_offset(storage_va), branch(storage_va, postmmu_syms["stage8"]))
-    struct.pack_into("<I", data, file_offset(iokit_bsd_va), branch(iokit_bsd_va, postmmu_syms["stage9"]))
-    struct.pack_into("<I", data, file_offset(late_disp_va), branch(late_disp_va, postmmu_syms["stage10"]))
-    struct.pack_into("<I", data, file_offset(wifi_probe_va), branch(wifi_probe_va, postmmu_syms["stage11"]))
-    struct.pack_into("<I", data, file_offset(mountroot_va), branch(mountroot_va, postmmu_syms["stage12"]))
-    struct.pack_into("<I", data, file_offset(load_init_va), branch(load_init_va, postmmu_syms["stage13"]))
+    if not args.panic_screen_only:
+        struct.pack_into("<I", data, file_offset(after_mmu_va), branch(after_mmu_va, postmmu_syms["stage3"]))
+        struct.pack_into("<I", data, file_offset(pe_iokit_va), branch(pe_iokit_va, postmmu_syms["stage4_5"]))
+        struct.pack_into("<I", data, file_offset(init_scr_va), branch(init_scr_va, postmmu_syms["stage6"]))
+        struct.pack_into("<I", data, file_offset(bsd_init_call_va), branch(bsd_init_call_va, postmmu_syms["stage7"]))
+        struct.pack_into("<I", data, file_offset(storage_va), branch(storage_va, postmmu_syms["stage8"]))
+        struct.pack_into("<I", data, file_offset(iokit_bsd_va), branch(iokit_bsd_va, postmmu_syms["stage9"]))
+        struct.pack_into("<I", data, file_offset(late_disp_va), branch(late_disp_va, postmmu_syms["stage10"]))
+        struct.pack_into("<I", data, file_offset(wifi_probe_va), branch(wifi_probe_va, postmmu_syms["stage11"]))
+        struct.pack_into("<I", data, file_offset(mountroot_va), branch(mountroot_va, postmmu_syms["stage12"]))
+        struct.pack_into("<I", data, file_offset(load_init_va), branch(load_init_va, postmmu_syms["stage13"]))
     if not args.observability_only:
         struct.pack_into("<I", data, file_offset(vr_open_call_va), bl_vr_open_hdr)
         struct.pack_into("<I", data, file_offset(pre_lock_call_va), call_insn(pre_lock_call_va, modload_syms["modload_pre_hook"]))
@@ -1055,7 +1071,12 @@ def main() -> int:
 
     args.kernel.write_bytes(data)
     margin = panic_end_va - (p_load + len(p_code))
-    if args.observability_only:
+    if args.panic_screen_only:
+        print(f"patched {args.kernel.name} (panic-screen-only: FB_SETUP + gFont + early_exc + panic screen + _vc_colors alpha=0xFF, ZERO visual boot bands):")
+        print(f"  native verified   data_uuid={target_data_uuid}, _OSKextLockForModLoad={osk_lock_va:#x}, _OSKextUnlockForModLoad={osk_unlock_va:#x}")
+        print(f"  native verified   _native_source_root_policies_load ({vr_open_hdr_call_va:#x}) -> _vr_open_header ({vr_open_hdr_target:#x})")
+        print(f"  native verified   _assert_ml_cpu_signal_is_enabled.__desc_3U absent")
+    elif args.observability_only:
         print(f"patched {args.kernel.name} (observability-only: _vc_colors alpha=0xFF + right-edge late-probe bands 3..13 + early_exc + panic screen):")
         print(f"  native verified   data_uuid={target_data_uuid}, _OSKextLockForModLoad={osk_lock_va:#x}, _OSKextUnlockForModLoad={osk_unlock_va:#x}")
         print(f"  native verified   _native_source_root_policies_load ({vr_open_hdr_call_va:#x}) -> _vr_open_header ({vr_open_hdr_target:#x})")
@@ -1069,19 +1090,22 @@ def main() -> int:
         print(f"  vroot fix         _native_source_root_policies_load ({vr_open_call_va:#x}): {orig_vr_open_insn:#010x} -> {bl_vr_open_hdr:#010x} (bl _vr_open {vr_open_target:#x} -> bl _vr_open_header {vr_open_hdr_va:#x})")
         print(f"  sigp race fix     _assert_ml_cpu_signal_is_enabled+0x2c ({assert_sig_va + 0x2C:#x}): 0x14000003 -> 0xd503201f (nop)")
     print(f"  vc_colors fix     _vc_colors[0..7][2] ({vc_colors_va:#x}): 0x00xxxxxx -> 0xFFxxxxxx (opaque white-on-black)")
-    print(f"  band 1  blue      _start     ({entry_va:#x}) -> {stage1_va:#x} ({len(c1):#x}/{STAGE1_LIMIT:#x} B)")
-    print(f"  band 2  mag+B2    SCTLR      ({mmu_enable_va:#x}) -> {stage2_va:#x} ({len(c2):#x}/{STAGE2_LIMIT:#x} B, k1off={k1off:#x}, slot_va={slot_va:#x})")
-    print(f"  postmmu shared    painter    @ {postmmu_va:#x} ({len(postmmu_code):#x}/{POSTMMU_LIMIT:#x} B, rightmost 128 px)")
-    print(f"    band 3  yellow    AFTER_MMU  ({after_mmu_va:#x}) -> {postmmu_syms['stage3']:#x}")
-    print(f"    band 4/5 cyn/wht  PE_iokit   ({pe_iokit_va:#x}) -> {postmmu_syms['stage4_5']:#x} (callee={pe_iokit_target:#x})")
-    print(f"    band 6  orange    init_scr   ({init_scr_va:#x}) -> {postmmu_syms['stage6']:#x} (callee={init_scr_target:#x})")
-    print(f"    band 7  red       bsd_init   ({bsd_init_call_va:#x}) -> {postmmu_syms['stage7']:#x} (callee={bsd_init_target:#x})")
-    print(f"    band 8  lime      storage    ({storage_va:#x}) -> {postmmu_syms['stage8']:#x} (callee={storage_target:#x})")
-    print(f"    band 9  purple    IOKitBSD   ({iokit_bsd_va:#x}) -> {postmmu_syms['stage9']:#x} (callee={iokit_bsd_target:#x})")
-    print(f"    band 10 sky blue  late_disp  ({late_disp_va:#x}) -> {postmmu_syms['stage10']:#x} (callee={late_disp_target:#x})")
-    print(f"    band 11 pink      wifi_probe ({wifi_probe_va:#x}) -> {postmmu_syms['stage11']:#x} (callee={wifi_probe_target:#x})")
-    print(f"    band 12 gold      mountroot  ({mountroot_va:#x}) -> {postmmu_syms['stage12']:#x} (callee={mountroot_target:#x})")
-    print(f"    band 13 mint      load_init  ({load_init_va:#x}) -> {postmmu_syms['stage13']:#x} (callee={load_init_target:#x})")
+    if args.panic_screen_only:
+        print(f"  stage2_fb_only    SCTLR      ({mmu_enable_va:#x}) -> {stage2_va:#x} ({len(c2):#x}/{STAGE2_LIMIT:#x} B, k1off={k1off:#x}, slot_va={slot_va:#x}, NO band 2)")
+    else:
+        print(f"  band 1  blue      _start     ({entry_va:#x}) -> {stage1_va:#x} ({len(c1):#x}/{STAGE1_LIMIT:#x} B)")
+        print(f"  band 2  mag+B2    SCTLR      ({mmu_enable_va:#x}) -> {stage2_va:#x} ({len(c2):#x}/{STAGE2_LIMIT:#x} B, k1off={k1off:#x}, slot_va={slot_va:#x})")
+        print(f"  postmmu shared    painter    @ {postmmu_va:#x} ({len(postmmu_code):#x}/{POSTMMU_LIMIT:#x} B, rightmost 128 px)")
+        print(f"    band 3  yellow    AFTER_MMU  ({after_mmu_va:#x}) -> {postmmu_syms['stage3']:#x}")
+        print(f"    band 4/5 cyn/wht  PE_iokit   ({pe_iokit_va:#x}) -> {postmmu_syms['stage4_5']:#x} (callee={pe_iokit_target:#x})")
+        print(f"    band 6  orange    init_scr   ({init_scr_va:#x}) -> {postmmu_syms['stage6']:#x} (callee={init_scr_target:#x})")
+        print(f"    band 7  red       bsd_init   ({bsd_init_call_va:#x}) -> {postmmu_syms['stage7']:#x} (callee={bsd_init_target:#x})")
+        print(f"    band 8  lime      storage    ({storage_va:#x}) -> {postmmu_syms['stage8']:#x} (callee={storage_target:#x})")
+        print(f"    band 9  purple    IOKitBSD   ({iokit_bsd_va:#x}) -> {postmmu_syms['stage9']:#x} (callee={iokit_bsd_target:#x})")
+        print(f"    band 10 sky blue  late_disp  ({late_disp_va:#x}) -> {postmmu_syms['stage10']:#x} (callee={late_disp_target:#x})")
+        print(f"    band 11 pink      wifi_probe ({wifi_probe_va:#x}) -> {postmmu_syms['stage11']:#x} (callee={wifi_probe_target:#x})")
+        print(f"    band 12 gold      mountroot  ({mountroot_va:#x}) -> {postmmu_syms['stage12']:#x} (callee={mountroot_target:#x})")
+        print(f"    band 13 mint      load_init  ({load_init_va:#x}) -> {postmmu_syms['stage13']:#x} (callee={load_init_target:#x})")
     print(f"  font              gFont      -> {font_va:#x} ({len(font_blob):#x}/{FONT_LIMIT:#x} B)")
     print(f"  early_exc         TPIDR==0   @ {early_exc_va:#x} ({len(exc_code):#x}/{EARLY_EXC_LIMIT:#x} B, excepstack_top={excepstack_top:#x})")
     for vid, off, label in vec_slots:

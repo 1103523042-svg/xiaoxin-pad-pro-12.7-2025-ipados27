@@ -1850,20 +1850,655 @@ def build_mali_archive(
 
 def build_wifi_archive(s4, device: Path, tmp: Path, objdump_bin: str) -> Path:
     wdir = tmp / "wifi"
-    wdir.mkdir(parents=True, exist_ok=True)
+    src_dir = wdir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
     nm_kdrv = device / "nativemali/drivers/ipados27-nativemali/kdriver"
     wifi_m6 = device / "nativemali/drivers/ipados27-nativemali/mt6897-drivers/wifi-m6"
+
+    # Stage an editable copy of wifi-m6/* so patched headers are isolated and picked up by -I src_dir.
+    for item in wifi_m6.iterdir():
+        if item.is_file():
+            shutil.copy2(item, src_dir / item.name)
+
+    # Hard regression gate: io_copy_to() must never take a WC memcpy shortcut
+    # (XNU _wimg_to_pte downgrades pa < gPhysBase to Device, causing ESR 0x96000061).
+    cs_orig = (src_dir / "Tb375fcConnSys.cpp").read_text()
+    if "memcpy(reinterpret_cast<void *>(dst_va)" in cs_orig:
+        raise RuntimeError("Tb375fcConnSys.cpp io_copy_to() still contains WC memcpy shortcut!")
+
+    # Port verified v20aj/v20ak/v20as Wi-Fi fixes from build_nativemali_kernel.py.
+    wb_txt = replace_exact(
+        (src_dir / "Tb375fcWifiBridge.h").read_text(),
+        "int  tb375fc_wifi_bss_count(void);",
+        "int  tb375fc_wifi_bss_count(void);\n"
+        "void tb375fc_wifi_clear_scan_cache(void);",
+        "Tb375fcWifiBridge declare tb375fc_wifi_clear_scan_cache",
+    )
+    (src_dir / "Tb375fcWifiBridge.h").write_text(wb_txt)
+
+    we_txt = (src_dir / "Tb375fcWifiEngine.h").read_text()
+    we_txt = replace_exact(
+        we_txt,
+        "extern \"C\" {\n"
+        "extern void read_random(void *buffer, unsigned int numBytes);\n"
+        "extern uint64_t mach_continuous_time(void);\n"
+        "extern kern_return_t thread_policy_set(thread_t thread, uint32_t flavor, int32_t *policy_info, uint32_t count);\n"
+        "}",
+        "extern \"C\" {\n"
+        "extern void read_random(void *buffer, unsigned int numBytes);\n"
+        "extern uint64_t mach_continuous_time(void);\n"
+        "extern kern_return_t thread_policy_set(thread_t thread, uint32_t flavor, int32_t *policy_info, uint32_t count);\n"
+        "extern void delay_for_interval(uint32_t interval, uint32_t scale_factor);\n"
+        "extern int sysctl_thread_bind_cpuid(int cpuid);\n"
+        "extern int cpu_number(void);\n"
+        "extern volatile uint32_t gTb375fcDisplayOff __attribute__((weak));\n"
+        "}",
+        "Tb375fcWifiEngine declare delay_for_interval + sysctl_thread_bind_cpuid + cpu_number + weak gTb375fcDisplayOff",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "    bool      rx_thread_running;\n",
+        "    bool      rx_thread_running;\n"
+        "    volatile uint64_t last_activity_ms;\n"
+        "    uint32_t rx_wake_flag;\n",
+        "Tb375fcWifiEngine v20as add last_activity_ms and rx_wake_flag to WifiState",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "static bool wf_tx15_submit(const void *pkt, uint32_t len) {\n"
+        "    if (!g_wf.initialized || !pkt || len == 0 || len > WF_TX15_BUF_STRIDE) return false;\n"
+        "    IOLockLock(g_wf.tx_lock);\n"
+        "    uint32_t idx = g_wf.tx15_cidx;\n"
+        "    uint32_t buf_off = DMA_OFF_TX15_BUFS + idx * WF_TX15_BUF_STRIDE;\n"
+        "    io_copy_to(wf_dma_va(buf_off), pkt, len, g_cs.dma_pool.is_wc);\n"
+        "    wf_write_desc(DMA_OFF_TX15_RING, idx, wf_dma_pa(buf_off), len, true);\n"
+        "    g_wf.tx15_cidx = (idx + 1U) % WF_TX15_SZ;\n"
+        "    cs_w32(g_cs.connsys.va, OFF_WFDMA0_TX15 + 0x8U, g_wf.tx15_cidx);\n"
+        "    IOLockUnlock(g_wf.tx_lock);\n"
+        "    return true;\n"
+        "}",
+        "static inline void wf_wake_poller(void) {\n"
+        "    __atomic_store_n(&g_wf.last_activity_ms, wf_continuous_ms(), __ATOMIC_RELEASE);\n"
+        "    __atomic_store_n(&g_wf.rx_wake_flag, 1U, __ATOMIC_RELEASE);\n"
+        "    thread_wakeup(reinterpret_cast<event_t>(&g_wf.rx_wake_flag));\n"
+        "}\n\n"
+        "static void wf_wait_poller_ms(uint32_t ms) {\n"
+        "    if (__atomic_exchange_n(&g_wf.rx_wake_flag, 0U, __ATOMIC_ACQ_REL) != 0U) return;\n"
+        "    uint64_t deadline = 0ULL;\n"
+        "    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);\n"
+        "    assert_wait_deadline(reinterpret_cast<event_t>(&g_wf.rx_wake_flag), THREAD_UNINT, deadline);\n"
+        "    if (__atomic_exchange_n(&g_wf.rx_wake_flag, 0U, __ATOMIC_ACQ_REL) != 0U) {\n"
+        "        clear_wait(current_thread(), THREAD_AWAKENED);\n"
+        "    } else {\n"
+        "        thread_block(THREAD_CONTINUE_NULL);\n"
+        "    }\n"
+        "}\n\n"
+        "static bool wf_tx15_submit(const void *pkt, uint32_t len) {\n"
+        "    if (!g_wf.initialized || !pkt || len == 0 || len > WF_TX15_BUF_STRIDE) return false;\n"
+        "    IOLockLock(g_wf.tx_lock);\n"
+        "    uint32_t idx = g_wf.tx15_cidx;\n"
+        "    uint32_t buf_off = DMA_OFF_TX15_BUFS + idx * WF_TX15_BUF_STRIDE;\n"
+        "    io_copy_to(wf_dma_va(buf_off), pkt, len, g_cs.dma_pool.is_wc);\n"
+        "    wf_write_desc(DMA_OFF_TX15_RING, idx, wf_dma_pa(buf_off), len, true);\n"
+        "    g_wf.tx15_cidx = (idx + 1U) % WF_TX15_SZ;\n"
+        "    cs_w32(g_cs.connsys.va, OFF_WFDMA0_TX15 + 0x8U, g_wf.tx15_cidx);\n"
+        "    IOLockUnlock(g_wf.tx_lock);\n"
+        "    wf_wake_poller();\n"
+        "    return true;\n"
+        "}",
+        "Tb375fcWifiEngine v20as add wf_wake_poller/wf_wait_poller_ms and wake on TX15",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "    IOLockUnlock(g_wf.tx_lock);\n"
+        "    return 0;\n"
+        "}\n"
+        "\n"
+        "static int wf_eth_tx_bridge_cb(",
+        "    IOLockUnlock(g_wf.tx_lock);\n"
+        "    wf_wake_poller();\n"
+        "    return 0;\n"
+        "}\n"
+        "\n"
+        "static int wf_eth_tx_bridge_cb(",
+        "Tb375fcWifiEngine v20as wake RX poller immediately on TX0",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "static void wf_free_tx0_token(uint32_t tok) {\n"
+        "    if (tok >= WF_TX0_SZ) return;\n"
+        "    IOLockLock(g_wf.tx_lock);\n"
+        "    uint32_t w = tok >> 6;\n"
+        "    uint64_t bit = 1ULL << (tok & 63U);\n"
+        "    if ((g_wf.tok_free[w] & bit) == 0ULL) {\n"
+        "        g_wf.tok_free[w] |= bit;\n"
+        "        g_wf.free_token_count++;\n"
+        "        g_wf.tx_freed++;\n"
+        "    }\n"
+        "    IOLockUnlock(g_wf.tx_lock);\n"
+        "}",
+        "static void wf_free_tx0_token_locked(uint32_t tok) {\n"
+        "    if (tok >= WF_TX0_SZ) return;\n"
+        "    uint32_t w = tok >> 6;\n"
+        "    uint64_t bit = 1ULL << (tok & 63U);\n"
+        "    if ((g_wf.tok_free[w] & bit) == 0ULL) {\n"
+        "        g_wf.tok_free[w] |= bit;\n"
+        "        g_wf.free_token_count++;\n"
+        "        g_wf.tx_freed++;\n"
+        "    }\n"
+        "}",
+        "Tb375fcWifiEngine v20ak wf_free_tx0_token_locked for batched RX3 unlock",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "            IOLockUnlock(g_wf.tx_lock);\n"
+        "            (void)wf_drain_rx3_safe();\n"
+        "            if (retry > 0) IODelay(25);\n"
+        "            IOLockLock(g_wf.tx_lock);",
+        "            IOLockUnlock(g_wf.tx_lock);\n"
+        "            (void)wf_drain_rx3_safe();\n"
+        "            if (retry > 0) delay_for_interval(50u, 1000u);\n"
+        "            IOLockLock(g_wf.tx_lock);",
+        "Tb375fcWifiEngine v20ak replace IODelay(25) busy-spin in wf_tx0_send_eth with sleeping wait",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "    uint32_t max_words = (len - 8U) / 4U;\n"
+        "    uint32_t idx = 0, got = 0;\n"
+        "    uint32_t last_p1 = 0U;\n"
+        "    while (got < total_cnt) {",
+        "    if (total_cnt == 0U || !g_wf.tx_lock) return;\n"
+        "    uint32_t max_words = (len - 8U) / 4U;\n"
+        "    uint32_t idx = 0, got = 0;\n"
+        "    uint32_t last_p1 = 0U;\n"
+        "    IOLockLock(g_wf.tx_lock);\n"
+        "    while (got < total_cnt) {",
+        "Tb375fcWifiEngine v20ak batch tx_lock acquire around wf_handle_msdu_report loop",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "        idx++;\n"
+        "        got++;\n"
+        "        if (tok < WF_TX0_SZ) wf_free_tx0_token(tok);\n"
+        "    }\n"
+        "}",
+        "        idx++;\n"
+        "        got++;\n"
+        "        if (tok < WF_TX0_SZ) wf_free_tx0_token_locked(tok);\n"
+        "    }\n"
+        "    IOLockUnlock(g_wf.tx_lock);\n"
+        "}",
+        "Tb375fcWifiEngine v20ak batch tx_lock release in wf_handle_msdu_report",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "static void wf_rx_poller_thread(void *, wait_result_t) {\n"
+        "    kprintf(\"[tb375fc-wifi] RX poller thread started (cached=%d tx0=%u rx0=%u rx3=%u)\\n\",\n"
+        "            g_cs.dma_pool_cached.va ? 1 : 0, WF_TX0_SZ, WF_RX0_SZ, WF_RX3_SZ);\n"
+        "    int32_t imp = 55; /* High priority P-core steering during Wi-Fi bursts */\n"
+        "    (void)thread_policy_set(current_thread(), 3u, &imp, 1u);\n"
+        "    uint32_t burstTail = 0;\n"
+        "    while (g_wf.rx_thread_running) {\n"
+        "        uint32_t work = 0;\n"
+        "        work += wf_drain_rx_ring(OFF_WFDMA0_RX2, DMA_OFF_RX2_RING, DMA_OFF_RX2_BUFS, WF_RX2_SZ, &g_wf.rx2_idx, 2U, g_wf.rx_tmp_buf);\n"
+        "        work += wf_drain_rx3_safe();\n"
+        "        uint32_t rx0 = wf_drain_rx_ring(OFF_WFDMA0_RX0, DMA_OFF_RX0_RING, DMA_OFF_RX0_BUFS, WF_RX0_SZ, &g_wf.rx0_idx, 0U, g_wf.rx_tmp_buf);\n"
+        "        work += rx0;\n"
+        "        if (rx0 > 0U) work += wf_drain_rx3_safe();\n"
+        "        work += wf_drain_rx_ring(OFF_WFDMA0_RX1, DMA_OFF_RX1_RING, DMA_OFF_RX1_BUFS, WF_RX1_SZ, &g_wf.rx1_idx, 1U, g_wf.rx_tmp_buf);\n"
+        "        if (work > 0U) {\n"
+        "            burstTail = 16U;\n"
+        "        } else if (burstTail > 0U) {\n"
+        "            burstTail--;\n"
+        "            IODelay(50);\n"
+        "        } else {\n"
+        "            IOSleep(1);\n"
+        "        }\n"
+        "    }\n"
+        "    (void)thread_terminate(current_thread());\n"
+        "}",
+        "static void wf_rx_poller_thread(void *, wait_result_t) {\n"
+        "    /* v20ak (Issue #3b): Pin Wi-Fi RX poller to E-core cpu 1 (no imp=55 P-core preemption)\n"
+        "     * and replace IODelay(50) busy-spin with true sleeping wait + idle backoff! */\n"
+        "    const int c0 = cpu_number();\n"
+        "    const int brc = sysctl_thread_bind_cpuid(1);\n"
+        "    kprintf(\"[tb375fc-wifi] RX poller thread started (cached=%d tx0=%u rx0=%u rx3=%u ecore cpu %d->1(now=%d) rc=%d)\\n\",\n"
+        "            g_cs.dma_pool_cached.va ? 1 : 0, WF_TX0_SZ, WF_RX0_SZ, WF_RX3_SZ, c0, cpu_number(), brc);\n"
+        "    uint32_t burstTail = 0U;\n"
+        "    uint32_t idleTicks = 0U;\n"
+        "    __atomic_store_n(&g_wf.last_activity_ms, wf_continuous_ms(), __ATOMIC_RELEASE);\n"
+        "    while (g_wf.rx_thread_running) {\n"
+        "        uint32_t work = 0;\n"
+        "        work += wf_drain_rx_ring(OFF_WFDMA0_RX2, DMA_OFF_RX2_RING, DMA_OFF_RX2_BUFS, WF_RX2_SZ, &g_wf.rx2_idx, 2U, g_wf.rx_tmp_buf);\n"
+        "        work += wf_drain_rx3_safe();\n"
+        "        uint32_t rx0 = wf_drain_rx_ring(OFF_WFDMA0_RX0, DMA_OFF_RX0_RING, DMA_OFF_RX0_BUFS, WF_RX0_SZ, &g_wf.rx0_idx, 0U, g_wf.rx_tmp_buf);\n"
+        "        work += rx0;\n"
+        "        if (rx0 > 0U) work += wf_drain_rx3_safe();\n"
+        "        work += wf_drain_rx_ring(OFF_WFDMA0_RX1, DMA_OFF_RX1_RING, DMA_OFF_RX1_BUFS, WF_RX1_SZ, &g_wf.rx1_idx, 1U, g_wf.rx_tmp_buf);\n"
+        "        if (work > 0U) {\n"
+        "            burstTail = 4U;\n"
+        "            idleTicks = 0U;\n"
+        "            __atomic_store_n(&g_wf.last_activity_ms, wf_continuous_ms(), __ATOMIC_RELEASE);\n"
+        "        } else if (burstTail > 0U) {\n"
+        "            burstTail--;\n"
+        "            delay_for_interval(150u, 1000u);\n"
+        "        } else {\n"
+        "            const uint64_t now_ms = wf_continuous_ms();\n"
+        "            const uint64_t last_ms = __atomic_load_n(&g_wf.last_activity_ms, __ATOMIC_ACQUIRE);\n"
+        "            const bool dispOff = (&gTb375fcDisplayOff != nullptr &&\n"
+        "                                  __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);\n"
+        "            if (last_ms != 0ULL && now_ms <= last_ms + 1000ULL) {\n"
+        "                if (idleTicks <= 20U) idleTicks++;\n"
+        "                wf_wait_poller_ms((idleTicks > 20U) ? 3U : 1U);\n"
+        "            } else {\n"
+        "                idleTicks = 21U;\n"
+        "                wf_wait_poller_ms(dispOff ? 60U : 15U);\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    (void)thread_terminate(current_thread());\n"
+        "}",
+        "Tb375fcWifiEngine v20as adaptive idle backoff (1-3ms active, 15ms screen-ON quiet, 60ms screen-OFF) + instant TX wake",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "    uint8_t   cmd_seq;\n"
+        "    uint16_t  mgmt_seq;\n"
+        "    uint8_t   ch_token;",
+        "    uint8_t   cmd_seq;\n"
+        "    uint16_t  mgmt_seq;\n"
+        "    uint8_t   ch_token;\n"
+        "    uint8_t   mgmt_tx_mode; /* 0=FR1+SPE1, 1=FR0+SPE1, 2=FR1+SPE0 */",
+        "Tb375fcWifiEngine add mgmt_tx_mode field",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "static bool wf_send_mgmt_frame(const uint8_t *frame, uint32_t flen, uint8_t wlan_idx, uint8_t band) {\n"
+        "    if (!frame || flen < 24U || 32U + flen > WF_TX15_BUF_STRIDE) return false;\n"
+        "    uint8_t buf[WF_TX15_BUF_STRIDE];\n"
+        "    uint16_t fc = wf_le16(frame);\n"
+        "    uint32_t ftype = (fc >> 2) & 0x3U;\n"
+        "    uint32_t fsub  = (fc >> 4) & 0xFU;\n"
+        "    uint32_t total = 32U + flen;\n"
+        "    uint32_t eth_off_w = (8U + 24U) >> 1; /* (pse_hdr=8 + mac_hdr=24)/2 = 16 */\n"
+        "    uint32_t rate_code = (band == 2U) ? 0x004BU : 0x0000U; /* OFDM 6M (5G) or CCK 1M (2.4G) */\n"
+        "    uint8_t pid = static_cast<uint8_t>(32U + ((++g_wf.mgmt_seq) & 0x3FU));\n"
+        "\n"
+        "    Connac2xTxd txd = {};\n"
+        "    txd.dw[0] = (total & 0xFFFFU) | (eth_off_w << 16) | (2U << 23) | (0U << 25);\n"
+        "    txd.dw[1] = (wlan_idx & 0x3FFU) | (1U << 10) | (12U << 11) | (2U << 16) | (0U << 24) | (1U << 31);\n"
+        "    txd.dw[2] = fsub | (ftype << 4) | (31U << 16) | (1U << 31); /* FR=1 desc, life=31 */\n"
+        "    txd.dw[3] = (15U << 11) | (1U << 28); /* retry=15, BA_DISABLE=1 */\n"
+        "    txd.dw[5] = pid | (1U << 9); /* TXS_TO_MCU=1 */\n"
+        "    txd.dw[6] = (rate_code << 16);\n"
+        "    txd.dw[7] = (fsub << 16) | (ftype << 20);\n"
+        "\n"
+        "    memcpy(buf, &txd, 32U);\n"
+        "    memcpy(buf + 32U, frame, flen);\n"
+        "    return wf_tx15_submit(buf, total);\n"
+        "}",
+        "static bool wf_send_mgmt_frame_mode(const uint8_t *frame, uint32_t flen, uint8_t wlan_idx, uint8_t band, uint8_t tx_mode) {\n"
+        "    if (!frame || flen < 24U || 32U + flen > WF_TX15_BUF_STRIDE) return false;\n"
+        "    uint8_t buf[WF_TX15_BUF_STRIDE];\n"
+        "    uint16_t fc = wf_le16(frame);\n"
+        "    uint32_t ftype = (fc >> 2) & 0x3U;\n"
+        "    uint32_t fsub  = (fc >> 4) & 0xFU;\n"
+        "    uint32_t total = 32U + flen;\n"
+        "    uint32_t eth_off_w = (8U + 24U) >> 1; /* (pse_hdr=8 + mac_hdr=24)/2 = 16 */\n"
+        "    uint32_t rate_code = (band == 2U) ? 0x004BU : 0x0000U; /* OFDM 6M (5G) or CCK 1M (2.4G) */\n"
+        "    uint8_t pid = static_cast<uint8_t>(32U + ((++g_wf.mgmt_seq) & 0x3FU));\n"
+        "    const bool use_fr  = (tx_mode != 1U);\n"
+        "    const bool use_spe = (tx_mode != 2U);\n"
+        "\n"
+        "    Connac2xTxd txd = {};\n"
+        "    txd.dw[0] = (total & 0xFFFFU) | (eth_off_w << 16) | (2U << 23) | (0U << 25);\n"
+        "    txd.dw[1] = (wlan_idx & 0x3FFU) | (1U << 10) | (12U << 11) | (2U << 16) | (0U << 24) | (1U << 31);\n"
+        "    txd.dw[2] = fsub | (ftype << 4) | (31U << 16) | (use_fr ? (1U << 31) : 0U);\n"
+        "    txd.dw[3] = (15U << 11) | (1U << 28); /* retry=15, BA_DISABLE=1 */\n"
+        "    txd.dw[5] = pid | (1U << 9); /* TXS_TO_MCU=1 */\n"
+        "    txd.dw[6] = (use_fr ? (rate_code << 16) : 0U) | (use_spe ? (1U << 10) : 0U);\n"
+        "    txd.dw[7] = (fsub << 16) | (ftype << 20);\n"
+        "\n"
+        "    memcpy(buf, &txd, 32U);\n"
+        "    memcpy(buf + 32U, frame, flen);\n"
+        "    return wf_tx15_submit(buf, total);\n"
+        "}\n\n"
+        "static bool wf_send_mgmt_frame(const uint8_t *frame, uint32_t flen, uint8_t wlan_idx, uint8_t band) {\n"
+        "    return wf_send_mgmt_frame_mode(frame, flen, wlan_idx, band, g_wf.mgmt_tx_mode);\n"
+        "}",
+        "Tb375fcWifiEngine fix wf_send_mgmt_frame SPE_IDX_SEL=1 + mode fallback",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "        } else if (eid == EID_CH_PRIVILEGE && plen >= 4U) {\n"
+        "            g_wf.evt_ch_grant_tok = pl[1];\n"
+        "            g_wf.evt_ch_grant_status = pl[2];\n"
+        "            g_wf.evt_ch_grant_cnt++;",
+        "        } else if (eid == EID_CH_PRIVILEGE && plen >= 4U) {\n"
+        "            g_wf.evt_ch_grant_tok = pl[1];\n"
+        "            g_wf.evt_ch_grant_status = pl[2];\n"
+        "            g_wf.evt_ch_grant_cnt++;\n"
+        "            kprintf(\"[tb375fc-wifi] CH_PRIV grant bss=%u tok=%u st=%u dbdc=%u plen=%u\\n\",\n"
+        "                    pl[0], pl[1], pl[2], (plen > 3U) ? pl[3] : 0xFFU, plen);",
+        "Tb375fcWifiEngine log EID_CH_PRIVILEGE grant details",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "                if (age <= 90000ULL) {",
+        "                if (age <= 25000ULL) {",
+        "Tb375fcWifiEngine tighten stale scan eviction 90s -> 25s",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "static void wf_disconnect_internal(bool send_deauth) {",
+        "static void wifi_clear_scan_cache(void) {\n"
+        "    if (!g_wf.state_lock) return;\n"
+        "    IOLockLock(g_wf.state_lock);\n"
+        "    g_wf.scan_count = 0U;\n"
+        "    IOLockUnlock(g_wf.state_lock);\n"
+        "}\n\n"
+        "static void wf_disconnect_internal(bool send_deauth) {",
+        "Tb375fcWifiEngine add wifi_clear_scan_cache",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "    /* Step 1: Locate target AP in scan cache (auto-scan if not found) */\n"
+        "    auto find_ap = [&](Tb375fcWifiScanEntry *found) -> bool {\n"
+        "        IOLockLock(g_wf.state_lock);\n"
+        "        int best = -1;\n"
+        "        for (uint32_t i = 0; i < g_wf.scan_count; ++i) {\n"
+        "            const Tb375fcWifiScanEntry &e = g_wf.scan_list[i];\n"
+        "            if (bssid_given && memcmp(e.bssid, in.bssid, 6U) != 0) continue;\n"
+        "            if (!bssid_given) {\n"
+        "                if (e.ssid_len != target_ssid_len || memcmp(e.ssid, in.ssid, target_ssid_len) != 0) continue;\n"
+        "            }\n"
+        "            if (in.channel != 0 && e.channel != in.channel) continue;\n"
+        "            if (in.band != 0 && e.band != in.band) continue;\n"
+        "            if (best < 0 || e.rssi > g_wf.scan_list[best].rssi) best = static_cast<int>(i);\n"
+        "        }\n"
+        "        bool ok = (best >= 0);\n"
+        "        if (ok) *found = g_wf.scan_list[best];\n"
+        "        IOLockUnlock(g_wf.state_lock);\n"
+        "        return ok;\n"
+        "    };\n"
+        "\n"
+        "    Tb375fcWifiScanEntry ap = {};\n"
+        "    if (!find_ap(&ap) && (in.flags & 1U) == 0U) {\n"
+        "        Tb375fcWifiScanIn sin = { 0U, 60U };\n"
+        "        Tb375fcWifiScanOut *sout = static_cast<Tb375fcWifiScanOut *>(IOMallocData(sizeof(Tb375fcWifiScanOut)));\n"
+        "        if (sout) {\n"
+        "            wifi_cmd_scan(sin, sout);\n"
+        "            IOFreeData(sout, sizeof(Tb375fcWifiScanOut));\n"
+        "        }\n"
+        "        find_ap(&ap);\n"
+        "    }",
+        "    /* Step 1: Locate freshest matching AP in scan cache (auto-scan if not found or stale) */\n"
+        "    auto find_ap = [&](Tb375fcWifiScanEntry *found, uint64_t *found_age_ms,\n"
+        "                       bool use_bssid, const uint8_t *excl_bssid, uint8_t excl_ch,\n"
+        "                       bool prefer_2g) -> bool {\n"
+        "        uint64_t now_ms = wf_continuous_ms();\n"
+        "        IOLockLock(g_wf.state_lock);\n"
+        "        int best = -1;\n"
+        "        uint64_t best_age = ~0ULL;\n"
+        "        for (uint32_t i = 0; i < g_wf.scan_count; ++i) {\n"
+        "            const Tb375fcWifiScanEntry &e = g_wf.scan_list[i];\n"
+        "            if (use_bssid && memcmp(e.bssid, in.bssid, 6U) != 0) continue;\n"
+        "            if (!use_bssid) {\n"
+        "                if (e.ssid_len != target_ssid_len || memcmp(e.ssid, in.ssid, target_ssid_len) != 0) continue;\n"
+        "            }\n"
+        "            if (excl_bssid && memcmp(e.bssid, excl_bssid, 6U) == 0 && (excl_ch == 0U || e.channel == excl_ch)) continue;\n"
+        "            if (in.channel != 0 && e.channel != in.channel) continue;\n"
+        "            if (in.band != 0 && e.band != in.band) continue;\n"
+        "            uint64_t age = (now_ms >= g_wf.scan_seen_ms[i]) ? (now_ms - g_wf.scan_seen_ms[i]) : 0ULL;\n"
+        "            if (best < 0) {\n"
+        "                best = static_cast<int>(i); best_age = age;\n"
+        "                continue;\n"
+        "            }\n"
+        "            const Tb375fcWifiScanEntry &b = g_wf.scan_list[best];\n"
+        "            const bool e_fresh = (age <= 20000ULL);\n"
+        "            const bool b_fresh = (best_age <= 20000ULL);\n"
+        "            bool take = false;\n"
+        "            if (e_fresh != b_fresh) {\n"
+        "                take = e_fresh;\n"
+        "            } else if (prefer_2g && e.band != b.band) {\n"
+        "                take = (e.band == 1U);\n"
+        "            } else if (static_cast<int>(e.rssi) >= static_cast<int>(b.rssi) + 6) {\n"
+        "                take = true;\n"
+        "            } else if (static_cast<int>(b.rssi) >= static_cast<int>(e.rssi) + 6) {\n"
+        "                take = false;\n"
+        "            } else if (age + 5000ULL < best_age) {\n"
+        "                take = true;\n"
+        "            }\n"
+        "            if (take) { best = static_cast<int>(i); best_age = age; }\n"
+        "        }\n"
+        "        bool ok = (best >= 0);\n"
+        "        if (ok) {\n"
+        "            *found = g_wf.scan_list[best];\n"
+        "            if (found_age_ms) *found_age_ms = best_age;\n"
+        "        }\n"
+        "        IOLockUnlock(g_wf.state_lock);\n"
+        "        return ok;\n"
+        "    };\n\n"
+        "    Tb375fcWifiScanEntry ap = {};\n"
+        "    uint64_t ap_age_ms = 0ULL;\n"
+        "    bool have_ap = find_ap(&ap, &ap_age_ms, bssid_given, nullptr, 0U, false);\n"
+        "    if (!have_ap && bssid_given && target_ssid_len > 0U) {\n"
+        "        have_ap = find_ap(&ap, &ap_age_ms, false, nullptr, 0U, false);\n"
+        "    }\n"
+        "    if ((!have_ap || ap_age_ms > 20000ULL) && (in.flags & 1U) == 0U) {\n"
+        "        Tb375fcWifiScanIn sin = { 0U, 55U };\n"
+        "        Tb375fcWifiScanOut *sout = static_cast<Tb375fcWifiScanOut *>(IOMallocData(sizeof(Tb375fcWifiScanOut)));\n"
+        "        if (sout) {\n"
+        "            wifi_cmd_scan(sin, sout);\n"
+        "            IOFreeData(sout, sizeof(Tb375fcWifiScanOut));\n"
+        "        }\n"
+        "        have_ap = find_ap(&ap, &ap_age_ms, bssid_given, nullptr, 0U, false);\n"
+        "        if ((!have_ap || ap_age_ms > 15000ULL) && target_ssid_len > 0U) {\n"
+        "            Tb375fcWifiScanEntry fresh_ap = {};\n"
+        "            uint64_t fresh_age = ~0ULL;\n"
+        "            if (find_ap(&fresh_ap, &fresh_age, false, nullptr, 0U, false) && (!have_ap || fresh_age + 5000ULL < ap_age_ms)) {\n"
+        "                ap = fresh_ap; ap_age_ms = fresh_age; have_ap = true;\n"
+        "            }\n"
+        "        }\n"
+        "    }",
+        "Tb375fcWifiEngine freshness-aware find_ap + stale BSSID bypass",
+    )
+    we_txt = replace_exact(
+        we_txt,
+        "    memcpy(out->bssid, ap.bssid, 6U);\n"
+        "    out->channel = ap.channel;\n"
+        "    out->band = ap.band;\n"
+        "    out->rssi = ap.rssi;\n"
+        "    out->security = ap.security;\n"
+        "\n"
+        "    /* Step 3: Request Channel Privilege */\n"
+        "    uint8_t tok = ++g_wf.ch_token;\n"
+        "    if (tok == 0) tok = ++g_wf.ch_token;\n"
+        "    uint32_t prev_grant = g_wf.evt_ch_grant_cnt;\n"
+        "    wf_cmd_ch_priv(0U, tok, ap.channel, ap.band, 5000U);\n"
+        "    bool granted = false;\n"
+        "    for (int i = 0; i < 200; ++i) {\n"
+        "        if (g_wf.evt_ch_grant_cnt != prev_grant) { granted = true; break; }\n"
+        "        IOSleep(10);\n"
+        "    }\n"
+        "    if (!granted) {\n"
+        "        out->rc = -5; out->failed_step = 5;\n"
+        "        return out->rc;\n"
+        "    }\n"
+        "\n"
+        "    /* Step 4: Create STA Record at state 1 */\n"
+        "    bool use_qos = (ap.flags & 1U) != 0U;\n"
+        "    bool use_ht  = (ap.flags & 2U) != 0U;\n"
+        "    wf_cmd_update_sta_record(ap.bssid, 1U, 0U, ap.band, false, false);\n"
+        "    IOSleep(20);\n"
+        "\n"
+        "    /* Step 5: 802.11 Open Authentication */\n"
+        "    g_wf.state = WIFI_STATE_AUTH;\n"
+        "    bool auth_ok = false;\n"
+        "    for (int attempt = 0; attempt < 4 && !auth_ok; ++attempt) {\n"
+        "        uint8_t auth[30];\n"
+        "        wf_put_le16(auth + 0, 0x00B0U);\n"
+        "        wf_put_le16(auth + 2, 0U);\n"
+        "        memcpy(auth + 4, ap.bssid, 6U);\n"
+        "        memcpy(auth + 10, WF_OWN_MAC, 6U);\n"
+        "        memcpy(auth + 16, ap.bssid, 6U);\n"
+        "        wf_put_le16(auth + 22, static_cast<uint16_t>((++g_wf.mgmt_seq) << 4));\n"
+        "        wf_put_le16(auth + 24, 0U); /* Open System */\n"
+        "        wf_put_le16(auth + 26, 1U); /* Seq 1 */\n"
+        "        wf_put_le16(auth + 28, 0U); /* Status 0 */\n"
+        "        uint32_t prev_a = g_wf.auth_rx_cnt;\n"
+        "        wf_send_mgmt_frame(auth, sizeof(auth), WF_AP_WLAN_IDX, ap.band);\n"
+        "        for (int i = 0; i < 40; ++i) {\n"
+        "            if (g_wf.auth_rx_cnt != prev_a) {\n"
+        "                out->status_code = g_wf.auth_rx_status;\n"
+        "                if (g_wf.auth_rx_status == 0U) auth_ok = true;\n"
+        "                break;\n"
+        "            }\n"
+        "            IOSleep(10);\n"
+        "        }\n"
+        "        if (g_wf.auth_rx_cnt != prev_a && g_wf.auth_rx_status != 0U) break;\n"
+        "    }\n"
+        "    if (!auth_ok) {\n"
+        "        wf_cmd_ch_priv(1U, tok, ap.channel, ap.band, 0U);\n"
+        "        wf_cmd_remove_sta_record();\n"
+        "        g_wf.state = WIFI_STATE_READY;\n"
+        "        out->rc = -6; out->failed_step = 6;\n"
+        "        return out->rc;\n"
+        "    }",
+        "    uint8_t tok = 0;\n"
+        "    bool use_qos = (ap.flags & 1U) != 0U;\n"
+        "    bool use_ht  = (ap.flags & 2U) != 0U;\n"
+        "    bool auth_ok = false;\n"
+        "    for (int join_try = 0; join_try < 2 && !auth_ok; ++join_try) {\n"
+        "        memcpy(g_wf.bssid, ap.bssid, 6U);\n"
+        "        g_wf.channel = ap.channel;\n"
+        "        g_wf.band = ap.band;\n"
+        "        g_wf.rssi = ap.rssi;\n"
+        "        g_wf.security = ap.security;\n"
+        "        g_wf.group_cipher = ap.group_cipher ? ap.group_cipher : 4U;\n"
+        "        g_wf.ap_flags = ap.flags;\n"
+        "        g_wf.beacon_interval = ap.beacon_interval ? ap.beacon_interval : 100U;\n"
+        "        g_wf.mgmt_tx_mode = 0U;\n"
+        "        use_qos = (ap.flags & 1U) != 0U;\n"
+        "        use_ht  = (ap.flags & 2U) != 0U;\n"
+        "        memcpy(out->bssid, ap.bssid, 6U);\n"
+        "        out->channel = ap.channel;\n"
+        "        out->band = ap.band;\n"
+        "        out->rssi = ap.rssi;\n"
+        "        out->security = ap.security;\n"
+        "        kprintf(\"[tb375fc-wifi] JOIN TRY#%d ssid=\\\"%s\\\" bssid=%02x:%02x:%02x:%02x:%02x:%02x ch=%u(%uG) sec=%u age=%llums bssid_given=%u\\n\",\n"
+        "                join_try, g_wf.ssid, ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],\n"
+        "                ap.channel, (ap.band == 2U) ? 5U : 2U, ap.security,\n"
+        "                (unsigned long long)ap_age_ms, bssid_given ? 1U : 0U);\n\n"
+        "        /* Step 3: Request Channel Privilege */\n"
+        "        tok = ++g_wf.ch_token;\n"
+        "        if (tok == 0) tok = ++g_wf.ch_token;\n"
+        "        uint32_t prev_grant = g_wf.evt_ch_grant_cnt;\n"
+        "        wf_cmd_ch_priv(0U, tok, ap.channel, ap.band, 5000U);\n"
+        "        bool granted = false;\n"
+        "        for (int i = 0; i < 200; ++i) {\n"
+        "            if (g_wf.evt_ch_grant_cnt != prev_grant) { granted = true; break; }\n"
+        "            IOSleep(10);\n"
+        "        }\n"
+        "        if (!granted) {\n"
+        "            out->rc = -5; out->failed_step = 5;\n"
+        "            return out->rc;\n"
+        "        }\n\n"
+        "        /* Step 4: Create STA Record at state 1 */\n"
+        "        wf_cmd_update_sta_record(ap.bssid, 1U, 0U, ap.band, false, false);\n"
+        "        IOSleep(20);\n\n"
+        "        /* Step 5: 802.11 Open Authentication (try FR1+SPE1, then FR0+SPE1, then FR1+SPE0) */\n"
+        "        g_wf.state = WIFI_STATE_AUTH;\n"
+        "        for (int attempt = 0; attempt < 4 && !auth_ok; ++attempt) {\n"
+        "            uint8_t tx_mode = (attempt <= 1) ? 0U : ((attempt == 2) ? 1U : 2U);\n"
+        "            uint8_t auth[30];\n"
+        "            wf_put_le16(auth + 0, 0x00B0U);\n"
+        "            wf_put_le16(auth + 2, 0U);\n"
+        "            memcpy(auth + 4, ap.bssid, 6U);\n"
+        "            memcpy(auth + 10, WF_OWN_MAC, 6U);\n"
+        "            memcpy(auth + 16, ap.bssid, 6U);\n"
+        "            wf_put_le16(auth + 22, static_cast<uint16_t>((++g_wf.mgmt_seq) << 4));\n"
+        "            wf_put_le16(auth + 24, 0U); /* Open System */\n"
+        "            wf_put_le16(auth + 26, 1U); /* Seq 1 */\n"
+        "            wf_put_le16(auth + 28, 0U); /* Status 0 */\n"
+        "            uint32_t prev_a = g_wf.auth_rx_cnt;\n"
+        "            wf_send_mgmt_frame_mode(auth, sizeof(auth), WF_AP_WLAN_IDX, ap.band, tx_mode);\n"
+        "            for (int i = 0; i < 40; ++i) {\n"
+        "                if (g_wf.auth_rx_cnt != prev_a) {\n"
+        "                    out->status_code = g_wf.auth_rx_status;\n"
+        "                    if (g_wf.auth_rx_status == 0U) {\n"
+        "                        g_wf.mgmt_tx_mode = tx_mode;\n"
+        "                        auth_ok = true;\n"
+        "                    }\n"
+        "                    break;\n"
+        "                }\n"
+        "                IOSleep(10);\n"
+        "            }\n"
+        "            if (g_wf.auth_rx_cnt != prev_a && g_wf.auth_rx_status != 0U) break;\n"
+        "        }\n"
+        "        if (!auth_ok) {\n"
+        "            wf_cmd_ch_priv(1U, tok, ap.channel, ap.band, 0U);\n"
+        "            wf_cmd_remove_sta_record();\n"
+        "            g_wf.state = WIFI_STATE_READY;\n"
+        "            if (join_try == 0 && target_ssid_len > 0U && (in.flags & 1U) == 0U) {\n"
+        "                kprintf(\"[tb375fc-wifi] Auth timeout on ch=%u(%uG) -> rescanning & retrying SSID without stale BSSID\\n\",\n"
+        "                        ap.channel, (ap.band == 2U) ? 5U : 2U);\n"
+        "                Tb375fcWifiScanIn sin = { 0U, 50U };\n"
+        "                Tb375fcWifiScanOut *sout = static_cast<Tb375fcWifiScanOut *>(IOMallocData(sizeof(Tb375fcWifiScanOut)));\n"
+        "                if (sout) {\n"
+        "                    wifi_cmd_scan(sin, sout);\n"
+        "                    IOFreeData(sout, sizeof(Tb375fcWifiScanOut));\n"
+        "                }\n"
+        "                Tb375fcWifiScanEntry alt_ap = {};\n"
+        "                uint64_t alt_age = ~0ULL;\n"
+        "                bssid_given = false;\n"
+        "                if (find_ap(&alt_ap, &alt_age, false, ap.bssid, ap.channel, ap.band == 2U)) {\n"
+        "                    ap = alt_ap; ap_age_ms = alt_age;\n"
+        "                    continue;\n"
+        "                }\n"
+        "            }\n"
+        "            out->rc = -6; out->failed_step = 6;\n"
+        "            return out->rc;\n"
+        "        }\n"
+        "    }",
+        "Tb375fcWifiEngine Auth TX mode fallback + stale-BSSID rescan retry",
+    )
+    (src_dir / "Tb375fcWifiEngine.h").write_text(we_txt)
+
+    cs_txt = replace_exact(
+        cs_orig,
+        "extern \"C\" int tb375fc_wifi_bss_count(void) {\n"
+        "    if (!g_wf.state_lock) return 0;\n"
+        "    IOLockLock(g_wf.state_lock);\n"
+        "    int n = static_cast<int>(g_wf.scan_count);\n"
+        "    IOLockUnlock(g_wf.state_lock);\n"
+        "    return n;\n"
+        "}",
+        "extern \"C\" int tb375fc_wifi_bss_count(void) {\n"
+        "    if (!g_wf.state_lock) return 0;\n"
+        "    IOLockLock(g_wf.state_lock);\n"
+        "    int n = static_cast<int>(g_wf.scan_count);\n"
+        "    IOLockUnlock(g_wf.state_lock);\n"
+        "    return n;\n"
+        "}\n\n"
+        "extern \"C\" void tb375fc_wifi_clear_scan_cache(void) {\n"
+        "    wifi_clear_scan_cache();\n"
+        "}",
+        "Tb375fcConnSys export tb375fc_wifi_clear_scan_cache",
+    )
+    (src_dir / "Tb375fcConnSys.cpp").write_text(cs_txt)
+
     cpp_rec = s4.load_compile_record("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
-    flags = ["-I", str(wifi_m6), "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-deprecated-declarations", "-Wno-sign-conversion", "-Wno-error"]
-    cs_o = compile_from_rec(s4, cpp_rec, wifi_m6 / "Tb375fcConnSys.cpp", wdir / "Tb375fcConnSys.o", extra_flags=flags)
+    flags = ["-I", str(src_dir), "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-deprecated-declarations", "-Wno-sign-conversion", "-Wno-error"]
+    cs_o = compile_from_rec(s4, cpp_rec, src_dir / "Tb375fcConnSys.cpp", wdir / "Tb375fcConnSys.o", extra_flags=flags)
     wn_o = compile_from_rec(s4, cpp_rec, nm_kdrv / "Tb375fcWifiNet.cpp", wdir / "Tb375fcWifiNet.o", extra_flags=flags)
-    gl_o = compile_from_rec(s4, cpp_rec, wifi_m6 / "Tb375fcWifiProbeGlue.cpp", wdir / "Tb375fcWifiProbeGlue.o", extra_flags=flags)
+    gl_o = compile_from_rec(s4, cpp_rec, src_dir / "Tb375fcWifiProbeGlue.cpp", wdir / "Tb375fcWifiProbeGlue.o", extra_flags=flags)
     cs_late, _ = s4.make_late_object(cs_o, "Tb375fcConnSys.cpp")
     wn_late, _ = s4.make_late_object(wn_o, "Tb375fcWifiNet.cpp")
     arc = wdir / "libTb375fcWifi.boe.a"
     s4.make_archive(arc, [cs_late, wn_late, gl_o])
     assert_zero_mod_init(objdump_bin, arc)
-    print(f"[10/12] Built {arc.name} ({arc.stat().st_size:,} B)", flush=True)
+    print(f"[10/12] Built {arc.name} ({arc.stat().st_size:,} B, aligned io_copy_to + v20as Wi-Fi fixes)", flush=True)
     return arc
 
 
